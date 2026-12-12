@@ -1,42 +1,52 @@
 //! The audit of 2026-12-11: tests of what it looked at, and of what it fixed.
 
 use super::*;
+use iroh::endpoint::{Connection, RecvStream, SendStream};
+use std::time::Instant;
 
-/// M1: a channel open to all has 128 places for strangers' links, and nothing says how many one stranger may have. One
-/// endpoint, one key, one address takes them all (a stream on each keeps it from being let go as idle), and the next
-/// stranger is told the node is busy.
+/// A stranger's link with `host`, and a stream on it that the host took (which keeps it from being let go as idle).
+async fn strangers_link(from: &Endpoint, host: &Dev, hint: &Hint) -> (Connection, SendStream, RecvStream) {
+    let conn = soon("a stranger's link", from.connect(at(host.id, hint), ALPN)).await.expect("a link");
+    let (mut send, mut recv) = soon("a stream", conn.open_bi()).await.expect("a stream");
+    send.write_all(&[1]).await.expect("the channel");
+    let mut answer = [0u8; 1];
+    soon("the answer", recv.read_exact(&mut answer)).await.expect("an answer");
+    assert_eq!(answer[0], 1, "the stream was not taken");
+    (conn, send, recv)
+}
+
+/// M1 (fixed): one endpoint, with one key at one address, took all 128 places there are for strangers' links, and the
+/// next stranger was told the node was busy. One address has sixteen now, whatever keys are used there: the next from
+/// it is told so, a stranger at another address still gets in, and a link let go gives its place back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn audit_one_stranger_takes_every_strangers_place() {
+async fn audit_one_address_has_sixteen_strangers_links_and_no_more() {
     let mut host = hosting(201, None, vec![]).await;
-    let hint = host.here().await;
-    let greedy = by_hand(202).await;
+    let elsewhere = said(&mut host).await;
+    let hint = Hint { helper: None, addresses: vec![format!("127.0.0.1:{}", port_of(&elsewhere))] };
+    let (one, two) = (by_hand(202).await, by_hand(207).await);
     let mut held = Vec::new();
-    for n in 0..128 {
-        let conn = soon("a stranger's link", greedy.connect(at(host.id, &hint), ALPN)).await.unwrap_or_else(|e| panic!("link {n}: {e:#}"));
-        let (mut send, mut recv) = soon("a stream", conn.open_bi()).await.expect("a stream");
-        send.write_all(&[1]).await.expect("the channel");
-        let mut answer = [0u8; 1];
-        soon("the answer", recv.read_exact(&mut answer)).await.unwrap_or_else(|e| panic!("stream {n}: {e:#}"));
-        assert_eq!(answer[0], 1, "stream {n} was not taken");
-        held.push((conn, send, recv));
+    for n in 0..16 {
+        held.push(strangers_link(if n % 2 == 0 { &one } else { &two }, &host, &hint).await);
     }
-    // Another stranger, who has done nothing: no place.
+    // The seventeenth from that address, with a key of its own: no place.
     let mut other = Dev::new(203);
     other.up().await;
-    let (why, message) = other.open(1, host.id, 1, &hint).await.expect_err("a 129th stranger's link was taken");
+    let (why, message) = other.open(1, host.id, 1, &hint).await.expect_err("a seventeenth link from one address was taken");
     assert_eq!(why, OpenError::Unreachable);
     assert_eq!(message, "It has all the links it takes.");
-    // And every one of the 128 is the same node's, as the host itself heard it.
-    let mut from_greedy = 0;
-    for event in host.drain().await {
-        if let Event::Incoming { node, .. } = event {
-            assert_eq!(node, *greedy.id().as_bytes());
-            from_greedy += 1;
-        }
+    // From another address (this machine's own on its network) there is one.
+    let away = by_hand(208).await;
+    let _kept = strangers_link(&away, &host, &elsewhere).await;
+    // One of the sixteen lets go: its place is there for the next.
+    let (conn, ..) = held.pop().unwrap();
+    conn.close(iroh::endpoint::VarInt::from_u32(0), b"");
+    let began = Instant::now();
+    let mut n = 2;
+    while other.open(n, host.id, 1, &hint).await.is_err() {
+        assert!(began.elapsed() < Duration::from_secs(10), "the place was never given back");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        n += 1;
     }
-    assert_eq!(from_greedy, 128);
-    drop(held);
-    greedy.close().await;
 }
 
 /// L1 (fixed): callers that cannot be answered at the address they give (as a packet that only says it comes from a

@@ -208,6 +208,9 @@ pub(crate) struct Limits {
     pub retry_from_source: usize,
     /// How many times a caller is turned away in [`REFUSALS_WINDOW`] before it is not answered for the rest of it.
     pub refusals: u32,
+    /// Links at once with nodes let in only because a channel is open to all, from one address (one /64 for IPv6), or
+    /// with one node through a link helper: so one caller does not take every place there is for strangers.
+    pub stranger_links: usize,
 }
 
 impl Limits {
@@ -221,6 +224,7 @@ impl Limits {
         retry_from: 32,
         retry_from_source: 2,
         refusals: 8,
+        stranger_links: 16,
     };
 }
 
@@ -925,7 +929,7 @@ struct Link {
     incoming: bool,
     /// Let in only because a channel is open to all: never told where this node is (iroh is not handed it), held to a
     /// small window counted against the budget, never used for a stream of this node's own, and no path said of it.
-    stranger: bool,
+    stranger: Option<Source>,
     stop: CancellationToken,
     /// What the connection is closed with, and what its streams are told, where something ended it.
     ended: Mutex<Option<(u32, Closed)>>,
@@ -1150,6 +1154,8 @@ struct Run {
     links: Mutex<HashMap<EndpointId, Vec<Arc<Link>>>>,
     incoming_links: Arc<AtomicUsize>,
     stranger_links: AtomicUsize,
+    /// Of those, how many from each source (see [`Limits::stranger_links`]).
+    strangers: Mutex<HashMap<Source, usize>>,
     /// One dial at a time to any one node.
     dialling: Mutex<HashMap<EndpointId, Arc<tokio::sync::Mutex<()>>>>,
     streams: Mutex<HashMap<u64, Arc<Stream>>>,
@@ -1622,6 +1628,7 @@ impl Run {
             links: Mutex::default(),
             incoming_links,
             stranger_links: AtomicUsize::new(0),
+            strangers: Mutex::default(),
             dialling: Mutex::default(),
             streams: Mutex::default(),
             credits: Mutex::default(),
@@ -1730,7 +1737,7 @@ impl Run {
             match admitted {
                 Some(Admitted::Friend(conn, before)) => {
                     let peer = conn.remote_id();
-                    let link = run.linked(LinkConn::Full(conn), peer, true, false);
+                    let link = run.linked(LinkConn::Full(conn), peer, true, None);
                     for (mut send, mut recv) in before {
                         if lock(&link.opens).take().is_err() {
                             turn_back(&mut send, &mut recv, code::BUSY);
@@ -1739,7 +1746,7 @@ impl Run {
                         run.tasks.spawn(run.clone().taken_in(link.clone(), send, recv));
                     }
                 }
-                Some(Admitted::Stranger(early, caller)) => run.stranger(early, caller),
+                Some(Admitted::Stranger(early, caller)) => run.stranger(early, caller, source),
                 None => {}
             }
         });
@@ -1820,20 +1827,27 @@ impl Run {
 
     /// A node let in only because a channel is open to all: linked on the connection the handshake left, which iroh
     /// is never handed (so nothing tells it where this node is), within a window of its own that the budget counts
-    /// while it is up, and only while there are not already as many of those as the budget lets be.
-    fn stranger(self: &Arc<Self>, early: IncomingZeroRttConnection, caller: EndpointId) {
-        let busy = self.incoming_links.load(Ordering::Relaxed) >= MOST_INCOMING_LINKS
+    /// while it is up, and only while there are not already as many of those as the budget lets be, or as many from
+    /// `source` as one source may have.
+    fn stranger(self: &Arc<Self>, early: IncomingZeroRttConnection, caller: EndpointId, source: Source) {
+        let mut strangers = lock(&self.strangers);
+        let from_here = strangers.get(&source).copied().unwrap_or(0);
+        let busy = from_here >= self.limits.stranger_links
+            || self.incoming_links.load(Ordering::Relaxed) >= MOST_INCOMING_LINKS
             || self.stranger_links.load(Ordering::Relaxed) >= MOST_STRANGER_LINKS
             || self.budget.try_acquire_many(STRANGER_LINK as u32).map(|held| held.forget()).is_err();
         if busy {
             early.close(VarInt::from_u32(code::BUSY), b"busy");
             return;
         }
-        self.linked(LinkConn::Early(early), caller, true, true);
+        strangers.insert(source, from_here + 1);
+        drop(strangers);
+        self.linked(LinkConn::Early(early), caller, true, Some(source));
     }
 
     /// A link is up: it is listed, and a task carries it until it ends.
-    fn linked(self: &Arc<Self>, conn: LinkConn, peer: EndpointId, incoming: bool, stranger: bool) -> Arc<Link> {
+    fn linked(self: &Arc<Self>, conn: LinkConn, peer: EndpointId, incoming: bool, from: Option<Source>) -> Arc<Link> {
+        let stranger = from.is_some();
         if !stranger {
             // A node this one let in by name, or one it dialled itself: QUIC may hold as much for it as a link does.
             conn.set_receive_window(LINK_WINDOW);
@@ -1843,7 +1857,7 @@ impl Run {
             peer,
             conn,
             incoming,
-            stranger,
+            stranger: from,
             stop: self.stop.child_token(),
             ended: Mutex::new(None),
             streams,
@@ -1905,8 +1919,16 @@ impl Run {
                 if link.incoming {
                     run.incoming_links.fetch_sub(1, Ordering::Relaxed);
                 }
-                if link.stranger {
+                if let Some(source) = link.stranger {
                     run.stranger_links.fetch_sub(1, Ordering::Relaxed);
+                    let mut strangers = lock(&run.strangers);
+                    if let Some(n) = strangers.get_mut(&source) {
+                        *n = n.saturating_sub(1);
+                        if *n == 0 {
+                            strangers.remove(&source);
+                        }
+                    }
+                    drop(strangers);
                     run.budget.add_permits(STRANGER_LINK);
                 }
                 run.say_path(&link.peer);
@@ -1967,7 +1989,7 @@ impl Run {
         let now = {
             let links = lock(&self.links);
             let mut best: Option<(PathKind, Option<u32>)> = None;
-            for link in links.get(peer).into_iter().flatten().filter(|l| l.live() && !l.stranger) {
+            for link in links.get(peer).into_iter().flatten().filter(|l| l.live() && l.stranger.is_none()) {
                 let Some(seen) = *lock(&link.path) else { continue };
                 best = Some(match best {
                     None => seen,
@@ -2200,7 +2222,7 @@ impl Run {
                 return Ok((link, false));
             }
             let conn = self.ep.connect(self.dial_addr(peer, hint), ALPN).await.map_err(|e| why_no_link(&e))?;
-            let link = self.linked(LinkConn::Full(conn), peer, false, false);
+            let link = self.linked(LinkConn::Full(conn), peer, false, None);
             if self.shared.let_go_count(&peer) != let_go {
                 link.end_with(code::NOT_ALLOWED, Closed::NotAllowed);
                 return Err((OpenError::TurnedAway, "This device no longer allows it.".to_string()));
@@ -2218,7 +2240,7 @@ impl Run {
 
     /// The newest link to `peer` that is up and may carry a stream of this node's own: never a stranger's.
     fn live_link(&self, peer: &EndpointId) -> Option<Arc<Link>> {
-        lock(&self.links).get(peer)?.iter().rev().find(|l| l.live() && !l.stranger).cloned()
+        lock(&self.links).get(peer)?.iter().rev().find(|l| l.live() && l.stranger.is_none()).cloned()
     }
 
     /// Where to dial `peer`, from what it last said: its link helper only where that is one of this node's own (this
@@ -2507,7 +2529,7 @@ impl Run {
         }
         for (peer, links) in lock(&self.links).iter() {
             for link in links.iter().filter(|l| l.incoming && l.ours.load(Ordering::Relaxed) == 0) {
-                let still = if link.stranger { admission.admits(peer) } else { admission.allowed(peer) };
+                let still = if link.stranger.is_some() { admission.admits(peer) } else { admission.allowed(peer) };
                 if !still {
                     link.end_with(code::NOT_ALLOWED, Closed::NotAllowed);
                 }
