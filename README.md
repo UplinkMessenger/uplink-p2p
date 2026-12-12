@@ -274,7 +274,7 @@ So that callers this node does not let in cannot hold its door shut for those it
 | Of those, from one address (one `/64` for IPv6), or one node through a helper | 4 |
 | Handshakes under way with callers through a link helper that this node let in by name: places of their own | 32, 2 for any one node |
 | How long a caller has to say who it is | 3 seconds; then the rest of the handshake, up to 10 in all |
-| When a caller straight to the address must first show it is where it says (QUIC's retry, before anything is set aside for it; a caller that cannot be answered there never gets past it) | once 32 handshakes are under way |
+| When a caller straight to the address must first show it is where it says (QUIC's retry, before anything is set aside for it; a caller that cannot be answered there never gets past it) | once 32 handshakes are under way, or 2 from its own address |
 | A caller turned away 8 times in 10 seconds | not answered for the rest of the 10 seconds: no handshake's arithmetic is done for it |
 
 What this does not give: a caller with many addresses still fills the pool for others straight to the address

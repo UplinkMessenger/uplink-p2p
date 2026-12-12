@@ -203,6 +203,9 @@ pub(crate) struct Limits {
     /// From how many handshakes under way a caller straight to the address that has not shown it is where it says it
     /// is (by answering what is sent there) is asked to, before anything is set aside for it.
     pub retry_from: usize,
+    /// The same, from how many handshakes under way from that one address: without it, whoever sends packets that only
+    /// say they come from a friend's address (which costs nothing) takes every place that address may have.
+    pub retry_from_source: usize,
     /// How many times a caller is turned away in [`REFUSALS_WINDOW`] before it is not answered for the rest of it.
     pub refusals: u32,
 }
@@ -216,6 +219,7 @@ impl Limits {
         identity: Duration::from_secs(3),
         handshake: Duration::from_secs(10),
         retry_from: 32,
+        retry_from_source: 2,
         refusals: 8,
     };
 }
@@ -1072,6 +1076,11 @@ impl Pools {
         Pools { any: Arc::new(Semaphore::new(limits.handshakes)), helper: Arc::new(Semaphore::new(limits.helper_handshakes)), held: Arc::default() }
     }
 
+    /// How many handshakes are under way with `source`.
+    fn of(&self, source: &Source) -> usize {
+        lock(&self.held).get(source).copied().unwrap_or(0)
+    }
+
     /// A place for one handshake, in the helper pool or the pool for anyone; none where the pool is full or `source`
     /// already has as many as one source may.
     fn take(&self, helper: bool, source: Source, limits: &Limits) -> Option<Slot> {
@@ -1674,7 +1683,7 @@ impl Run {
     /// channel open to all, is refused there and learns nothing of this node at all; one let in by name takes a place
     /// in a pool of its own, which callers straight to this node's address cannot fill. Any other caller is counted by
     /// where it comes from (no more than [`Limits::per_source`] at once from one address, one /64 for IPv6), is asked to
-    /// show that it is where it says it is once many handshakes are under way (QUIC's retry, which a caller that
+    /// show that it is where it says it is once many handshakes are under way, or some from its address (QUIC's retry, which a caller that
     /// cannot be answered there never gets past, before anything is set aside for it), has three seconds to say who it
     /// is, and is not answered for a while once it has been turned away too often.
     fn take_in(self: &Arc<Self>, mut incoming: Incoming) {
@@ -1702,7 +1711,9 @@ impl Run {
         if self.refusals.resting(&source, self.limits.refusals) {
             return incoming.ignore();
         }
-        if direct && self.limits.handshakes - self.pools.any.available_permits() >= self.limits.retry_from && !incoming.remote_addr_validated() {
+        let crowded = self.limits.handshakes - self.pools.any.available_permits() >= self.limits.retry_from
+            || self.pools.of(&source) >= self.limits.retry_from_source;
+        if direct && crowded && !incoming.remote_addr_validated() {
             match incoming.retry() {
                 Ok(()) => return,
                 Err(not) => incoming = not.into_incoming(),
