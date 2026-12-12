@@ -211,6 +211,9 @@ pub(crate) struct Limits {
     /// Links at once with nodes let in only because a channel is open to all, from one address (one /64 for IPv6), or
     /// with one node through a link helper: so one caller does not take every place there is for strangers.
     pub stranger_links: usize,
+    /// Of all the links with such nodes, how many that came through a link helper: ids are free to make, and the id is
+    /// all this node sees of a caller there, so one machine with many must leave places for those straight to the address.
+    pub helper_stranger_links: usize,
 }
 
 impl Limits {
@@ -225,6 +228,7 @@ impl Limits {
         retry_from_source: 2,
         refusals: 8,
         stranger_links: 16,
+        helper_stranger_links: MOST_STRANGER_LINKS / 2,
     };
 }
 
@@ -1828,11 +1832,13 @@ impl Run {
     /// A node let in only because a channel is open to all: linked on the connection the handshake left, which iroh
     /// is never handed (so nothing tells it where this node is), within a window of its own that the budget counts
     /// while it is up, and only while there are not already as many of those as the budget lets be, or as many from
-    /// `source` as one source may have.
+    /// `source` as one source may have, or, for one through a link helper, as many as may come that way.
     fn stranger(self: &Arc<Self>, early: IncomingZeroRttConnection, caller: EndpointId, source: Source) {
         let mut strangers = lock(&self.strangers);
         let from_here = strangers.get(&source).copied().unwrap_or(0);
+        let by_helper = || strangers.iter().filter(|(s, _)| matches!(s, Source::Node(_))).map(|(_, n)| n).sum::<usize>();
         let busy = from_here >= self.limits.stranger_links
+            || (matches!(source, Source::Node(_)) && by_helper() >= self.limits.helper_stranger_links)
             || self.incoming_links.load(Ordering::Relaxed) >= MOST_INCOMING_LINKS
             || self.stranger_links.load(Ordering::Relaxed) >= MOST_STRANGER_LINKS
             || self.budget.try_acquire_many(STRANGER_LINK as u32).map(|held| held.forget()).is_err();

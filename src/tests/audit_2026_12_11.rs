@@ -49,6 +49,84 @@ async fn audit_one_address_has_sixteen_strangers_links_and_no_more() {
     }
 }
 
+/// M1, its other way in (fixed): through a link helper this node sees only a caller's id, and ids are free to make. One
+/// id has no more links than one address, and all who come that way no more than half the places, so a machine with
+/// many ids leaves room for strangers straight to the address. (The limits are small here: two links an id, three
+/// through helpers.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn audit_strangers_through_helpers_leave_places_for_the_rest() {
+    assert_eq!(Limits::USUAL.helper_stranger_links, 64);
+    let (map, url, _helper) = iroh::test_utils::run_relay_server().await.expect("a link helper");
+    let written = url.to_string().trim_end_matches('/').to_string();
+    let limits = Limits { stranger_links: 2, helper_stranger_links: 3, ..Limits::USUAL };
+    let mut host = up_with(212, limits, Some(&map), vec![written]).await;
+    host.node.open_to_all(only(&[1]));
+    let port = loop {
+        let (helper, addresses) = host.whereabouts().await;
+        let v4 = addresses.iter().filter_map(|a| a.parse::<SocketAddr>().ok()).find(|a| a.is_ipv4());
+        if let (Some(_), Some(a)) = (helper, v4) {
+            break a.port();
+        }
+    };
+    // Callers with no way but the helper.
+    let by_helper = async |n: u8| {
+        Endpoint::builder(presets::Minimal)
+            .secret_key(SecretKey::from_bytes(&[n; 32]))
+            .relay_mode(RelayMode::Custom(map.clone()))
+            .ca_tls_config(iroh::tls::CaTlsConfig::insecure_skip_verify())
+            .clear_ip_transports()
+            .bind()
+            .await
+            .expect("an endpoint")
+    };
+    let there = EndpointAddr::from_parts(EndpointId::from_bytes(&host.id).unwrap(), [TransportAddr::Relay(url.clone())]);
+    // A link, or none where the host turned it away: with "busy", or, where that came before the caller's own handshake
+    // had ended, with what QUIC says instead (that the application closed it). Anything else is no refusal.
+    let call = async |from: &Endpoint| -> Option<(Connection, SendStream, RecvStream)> {
+        let conn = soon("a link through the helper", from.connect(there.clone(), ALPN)).await;
+        let conn = match conn {
+            Ok(conn) => conn,
+            Err(e) => {
+                assert!(format!("{e:#}").contains("closed during the handshake"), "{e:#}");
+                return None;
+            }
+        };
+        let answered = async {
+            let (mut send, mut recv) = conn.open_bi().await.ok()?;
+            send.write_all(&[1]).await.ok()?;
+            let mut answer = [0u8; 1];
+            recv.read_exact(&mut answer).await.ok()?;
+            Some((send, recv))
+        };
+        if let Some((send, recv)) = soon("the answer", answered).await {
+            return Some((conn, send, recv));
+        }
+        let why = soon("why it was closed", conn.closed()).await;
+        let refused = match &why {
+            iroh::endpoint::ConnectionError::ApplicationClosed(c) => c.reason.as_ref() == b"busy",
+            why => format!("{why:?}").contains("APPLICATION_ERROR"),
+        };
+        assert!(refused, "{why:?}");
+        None
+    };
+    let (one, two, three) = (by_helper(213).await, by_helper(214).await, by_helper(215).await);
+    let _a = call(&one).await.expect("one id's first link");
+    let _b = call(&one).await.expect("one id's second link");
+    assert!(call(&one).await.is_none(), "one id had a third link");
+    let last = call(&two).await.expect("another id's link");
+    assert!(call(&three).await.is_none(), "a fourth link through helpers was taken");
+    // Straight to the address there is still a place.
+    let straight = by_hand(216).await;
+    let _c = strangers_link(&straight, &host, &Hint { helper: None, addresses: vec![format!("127.0.0.1:{port}")] }).await;
+    // And one let go through the helper gives its place back.
+    last.0.close(iroh::endpoint::VarInt::from_u32(0), b"");
+    let began = Instant::now();
+    while call(&three).await.is_none() {
+        assert!(began.elapsed() < Duration::from_secs(10), "the place was never given back");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 /// L1 (fixed): callers that cannot be answered at the address they give (as a packet that only says it comes from a
 /// friend's address cannot) took all four places that address may have, and the friend there was not answered. A few
 /// packets a second keep it so. Asked to show the address is theirs from the third on, they take two, and the friend
